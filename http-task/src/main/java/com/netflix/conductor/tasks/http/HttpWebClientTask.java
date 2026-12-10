@@ -30,10 +30,10 @@ import com.netflix.conductor.model.TaskModel;
 import com.netflix.conductor.model.WorkflowModel;
 import com.netflix.conductor.tasks.http.providers.RestTemplateProvider;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import reactor.core.publisher.Mono;
 import reactor.netty.http.client.HttpClientRequest;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import static com.netflix.conductor.common.metadata.tasks.TaskType.TASK_TYPE_HTTP_WEBCLIENT;
 
@@ -100,7 +100,7 @@ public class HttpWebClientTask extends HttpTask {
                     .switchIfEmpty(
                             Mono.fromSupplier(
                                     () -> {
-                                        return new ObjectMapper().createObjectNode();
+                                        return objectMapper.createObjectNode();
                                     }))
                     .map(
                             jsonNode -> {
@@ -114,7 +114,7 @@ public class HttpWebClientTask extends HttpTask {
                             e -> {
                                 LOGGER.error(e.getMessage());
                                 HttpResponse resp = new HttpResponse();
-                                resp.headers = e.getHeaders();
+                                resp.headers = e.getHeaders().asMultiValueMap();
                                 resp.statusCode = e.getStatusCode().value();
                                 resp.body = e.getMessage();
                                 return Mono.just(resp);
