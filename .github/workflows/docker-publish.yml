@@ -1,12 +1,16 @@
 name: Publish Conductor OSS Docker image to ghcr.io
 
+# The TrasparenzAI organization only allows actions/checkout and GlueOps actions, so everything
+# else runs as plain shell: the JAR and the UI are built inside the official JDK and Node images,
+# then the image is built with docker/server/Dockerfile in PREBUILT mode (unchanged from upstream).
+#
 # RELEASE_VERSION, in order of precedence:
 #   1. the "version" input of a manual run (e.g. v3.35.0-anac.1 or 3.35.0-anac.1)
 #   2. the pushed tag (v3.35.0-anac.1 -> 3.35.0-anac.1)
 #   3. for pushes to main: the version in gradle.properties with -SNAPSHOT replaced by the
 #      short commit sha (3.34.0-SNAPSHOT -> 3.34.0-1a2b3c4)
-# The same value is passed to Gradle as -Pversion, so /actuator/info reports it as build.version,
-# and is used as the image tag next to the moving "anac" tag.
+# The same value is passed to Gradle as -Pversion, so /actuator/info reports it as build.version.
+# The moving "anac" tag is updated only by runs from main or from a tag.
 on:
   workflow_dispatch:
     inputs:
@@ -30,6 +34,8 @@ concurrency:
 env:
   # Repository variable INDEXING_BACKEND overrides it (elasticsearch8, elasticsearch7, opensearch, opensearch3).
   INDEXING_BACKEND: ${{ vars.INDEXING_BACKEND || 'elasticsearch8' }}
+  JDK_IMAGE: eclipse-temurin:25-jdk
+  NODE_IMAGE: node:22
 
 jobs:
   build-and-publish:
@@ -37,10 +43,9 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@v5
 
       - name: Set RELEASE_VERSION
-        id: version
         env:
           INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
@@ -56,63 +61,49 @@ jobs:
             echo "::error::Invalid version '$VERSION'"
             exit 1
           fi
-          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
           echo "RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
-          echo "Publishing $IMAGE:$VERSION"
-
-      - name: Set up JDK 25
-        uses: actions/setup-java@v5
-        with:
-          distribution: 'temurin'
-          java-version: '25'
-          cache: 'gradle'
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          echo "Publishing version $VERSION"
 
       - name: Build server JAR
         run: |
-          ./gradlew :conductor-server:build -x test -x spotlessCheck -x shadowJar \
-            -PindexingBackend=${INDEXING_BACKEND} \
-            -Pversion=${RELEASE_VERSION}
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version: '22'
-
-      - name: Build ui-next
-        run: |
-          corepack enable
-          cd ui-next
-          pnpm install --frozen-lockfile
-          NODE_OPTIONS=--max-old-space-size=4096 pnpm build
-
-      - name: Stage artifacts for Docker build
-        run: |
+          docker run --rm \
+            -v "$PWD":/conductor -w /conductor \
+            -e RELEASE_VERSION -e INDEXING_BACKEND \
+            "$JDK_IMAGE" \
+            ./gradlew :conductor-server:build -x test -x spotlessCheck -x shadowJar \
+              -PindexingBackend="$INDEXING_BACKEND" \
+              -Pversion="$RELEASE_VERSION" \
+              -Dorg.gradle.jvmargs=-Xmx3g --no-daemon
           mkdir -p docker/server/libs
           cp server/build/libs/*boot*.jar docker/server/libs/conductor-server.jar
 
-      - name: Log in to ghcr.io
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build ui-next
+        run: |
+          docker run --rm \
+            -v "$PWD/ui-next":/ui-next -w /ui-next \
+            -e NODE_OPTIONS=--max-old-space-size=4096 \
+            "$NODE_IMAGE" \
+            sh -c 'corepack enable && pnpm install && pnpm build'
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      - name: Build image
+        run: |
+          docker build \
+            --file docker/server/Dockerfile \
+            --build-arg PREBUILT=true \
+            --label "org.opencontainers.image.version=${RELEASE_VERSION}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            -t "${IMAGE}:${RELEASE_VERSION}" \
+            .
+          if [ "$GITHUB_REF" = "refs/heads/main" ] || [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            docker tag "${IMAGE}:${RELEASE_VERSION}" "${IMAGE}:anac"
+          fi
 
-      - name: Build and push image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: docker/server/Dockerfile
-          push: true
-          build-args: |
-            PREBUILT=true
-          labels: |
-            org.opencontainers.image.version=${{ env.RELEASE_VERSION }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          tags: |
-            ${{ env.IMAGE }}:${{ env.RELEASE_VERSION }}
-            ${{ env.IMAGE }}:anac
+      - name: Push image to ghcr.io
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push --all-tags "$IMAGE"
+          echo "### Published \`${IMAGE}:${RELEASE_VERSION}\`" >> "$GITHUB_STEP_SUMMARY"
