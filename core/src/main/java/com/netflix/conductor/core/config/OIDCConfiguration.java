@@ -17,6 +17,8 @@ import java.util.Collection;
 import java.util.Map;
 import java.util.stream.Collectors;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
@@ -33,17 +35,24 @@ import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.oauth2.client.*;
 import org.springframework.security.oauth2.client.registration.ClientRegistrationRepository;
-import org.springframework.security.oauth2.client.web.reactive.function.client.ServletOAuth2AuthorizedClientExchangeFilterFunction;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
 import org.springframework.security.oauth2.server.resource.authentication.JwtGrantedAuthoritiesConverter;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.web.reactive.function.client.ClientRequest;
+import org.springframework.web.reactive.function.client.ExchangeFilterFunction;
 import org.springframework.web.reactive.function.client.WebClient;
+
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 @Configuration
 @EnableWebSecurity
 @EnableConfigurationProperties(OIDCProperties.class)
 public class OIDCConfiguration {
+    private static final Logger LOGGER = LoggerFactory.getLogger(OIDCConfiguration.class);
+    private static final String CLIENT_PRINCIPAL = "conductor-server";
+
     private final OIDCProperties oidcProperties;
     ClientRegistrationRepository clientRegistrationRepository;
 
@@ -106,17 +115,47 @@ public class OIDCConfiguration {
     @Bean
     @ConditionalOnProperty(name = "conductor.security.oidc.enabled", havingValue = "true")
     public WebClient webClientOAuth2(OAuth2AuthorizedClientManager authorizedClientManager) {
-        ServletOAuth2AuthorizedClientExchangeFilterFunction oauth2 =
-                new ServletOAuth2AuthorizedClientExchangeFilterFunction(authorizedClientManager);
-        oauth2.setDefaultClientRegistrationId(oidcProperties.getClientRegistrationId());
+        String registrationId = oidcProperties.getClientRegistrationId();
+        // Obtain (or reuse until it expires) a client_credentials token and send it as Bearer.
+        // An explicit filter instead of ServletOAuth2AuthorizedClientExchangeFilterFunction:
+        // system tasks run outside any servlet request, and a missing token must fail the call
+        // instead of sending the request without Authorization.
+        ExchangeFilterFunction bearerToken =
+                (request, next) ->
+                        Mono.fromCallable(() -> authorize(authorizedClientManager, registrationId))
+                                .subscribeOn(Schedulers.boundedElastic())
+                                .map(
+                                        token ->
+                                                ClientRequest.from(request)
+                                                        .headers(h -> h.setBearerAuth(token))
+                                                        .build())
+                                .flatMap(next::exchange);
         return WebClient.builder()
                 .codecs(
                         configurer ->
                                 configurer
                                         .defaultCodecs()
                                         .maxInMemorySize(oidcProperties.getClientMaxInMemorySize()))
-                .apply(oauth2.oauth2Configuration())
+                .filter(bearerToken)
                 .build();
+    }
+
+    private static String authorize(OAuth2AuthorizedClientManager manager, String registrationId) {
+        try {
+            OAuth2AuthorizedClient client =
+                    manager.authorize(
+                            OAuth2AuthorizeRequest.withClientRegistrationId(registrationId)
+                                    .principal(CLIENT_PRINCIPAL)
+                                    .build());
+            if (client == null) {
+                throw new IllegalStateException(
+                        "No OAuth2 authorized client for registration " + registrationId);
+            }
+            return client.getAccessToken().getTokenValue();
+        } catch (RuntimeException e) {
+            LOGGER.error("Unable to obtain OAuth2 token for registration {}", registrationId, e);
+            throw e;
+        }
     }
 
     @Bean
